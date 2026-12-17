@@ -51,7 +51,7 @@ const PIDS={
 '11':['Borboleta','%',b=>b[0]*100/255],'14':['Sonda 1 banco 1','V',b=>b[0]/200],'15':['Sonda 2 banco 1','V',b=>b[0]/200],
 '2F':['Nível de combustível','%',b=>b[0]*100/255],'33':['Pressão barométrica','kPa',b=>b[0]],
 '42':['Tensão do módulo','V',b=>(b[0]*256+b[1])/1000],'52':['Etanol no combustível','%',b=>b[0]*100/255],'5C':['Temperatura do óleo','°C',b=>b[0]-40]};
-let link=null,buf='',wake=null,lost=false,run=false,codes={},mil='',volt='',proto='',samples=[],t0=0,demo=false;
+let log=[],link=null,buf='',wake=null,lost=false,run=false,codes={},mil='',volt='',proto='',samples=[],t0=0,demo=false;
 
 // Recebe texto do adaptador; '>' indica fim da resposta
 function feed(s){buf+=s.replace(/\0/g,'');if(buf.includes('>')&&wake){const i=buf.indexOf('>'),r=buf.slice(0,i);buf=buf.slice(i+1);const w=wake;wake=null;w.ok(r)}}
@@ -61,7 +61,8 @@ async function cmd(c,ms=6000){
   buf='';let tm;
   const p=new Promise((ok,no)=>{wake={ok,no};tm=setTimeout(()=>{wake=null;no(new Error('O adaptador não respondeu ao comando '+c+'.'))},ms)});
   p.catch(()=>{});
-  try{await link.write(c+'\r');return await p}finally{clearTimeout(tm)}
+  try{await link.write(c+'\r');const r=await p;if(log.length<400)log.push('> '+c+'\n'+r.trim());return r}
+  catch(e){if(log.length<400)log.push('> '+c+'\n(sem resposta: '+e.message+')');throw e}finally{clearTimeout(tm)}
 }
 // Transforma a resposta em mensagens de bytes, juntando respostas de várias linhas
 function msgs(r){
@@ -96,17 +97,26 @@ const codesText=()=>Object.entries(codes).map(([n,v])=>n+': '+(v===null?'sem res
 const fmt=v=>v.toFixed(Math.abs(v)<10?2:1).replace('.',',');
 
 async function session(open){
-  $('av').textContent='';lost=false;buf='';codes={};samples=[];volt='';mil='';run=true;
+  $('av').textContent='';log=[];proto='';lost=false;buf='';codes={};samples=[];volt='';mil='';run=true;
   $('rel').value='';$('bCopy').disabled=$('bDown').disabled=true;$('cods').textContent='Ainda não lidos';
   for(const b of ['bClass','bBle','bDemo'])$(b).disabled=true;
   let got=false;
   try{
     $('st').textContent='Conectando…';link=await open();
     $('st').textContent='Preparando o adaptador…';
-    await cmd('ATZ',8000);for(const c of ['ATE0','ATL0','ATS0','ATH0','ATSP0'])await cmd(c);
+    await cmd('ATZ',8000);for(const c of ['ATE0','ATL0','ATS0','ATH0','ATI','ATRV','ATSP0'])await cmd(c);
     $('st').textContent='Procurando o módulo do carro…';
     const first=await cmd('0100',25000);
-    if(!msgs(first).some(m=>m[0]===0x41))throw new Error('O adaptador conectou, mas o carro não respondeu. Confira se a ignição está ligada e o plugue bem encaixado.');
+    if(!msgs(first).some(m=>m[0]===0x41)){
+      let ok=false;
+      for(const n of '123456789'){
+        $('st').textContent='O carro não respondeu no automático. Testando protocolo '+n+' de 9…';
+        await cmd('ATPC').catch(()=>{});await cmd('ATSP'+n);
+        let r='';try{r=await cmd('0100',12000)}catch(e){if(lost)throw e;await new Promise(z=>setTimeout(z,1500));continue}
+        if(msgs(r).some(m=>m[0]===0x41)){ok=true;break}
+      }
+      if(!ok)throw new Error('O adaptador está funcionando, mas o carro não respondeu em nenhum dos 9 protocolos OBD2. Isso acontece com carros que usam protocolo próprio de fábrica, como a injeção GM de carros anteriores a 2010. O relatório abaixo traz o registro técnico completo: copie e mande para o Claude.');
+    }
     volt=(await cmd('ATRV')).trim();proto=(await cmd('ATDP')).trim();
     const sup=new Set();
     for(const base of [0,0x20,0x40]){
@@ -129,7 +139,7 @@ async function session(open){
     else $('av').textContent=e.message||String(e);
     $('st').textContent='Desconectado';
   }
-  if(got)report();
+  if(got||log.length)report();
   try{await link?.close()}catch{}
   link=null;run=false;$('bStop').disabled=true;for(const b of ['bClass','bBle','bDemo'])$(b).disabled=false;
 }
@@ -139,6 +149,7 @@ function report(){
   for(const p of ps){const v=samples.filter(s=>p in s).map(s=>s[p]);o+=PIDS[p][0]+' ('+PIDS[p][1]+'): '+fmt(v.reduce((a,b)=>Math.min(a,b)))+' / '+fmt(v.reduce((a,b)=>a+b,0)/v.length)+' / '+fmt(v.reduce((a,b)=>Math.max(a,b)))+'\n'}
   const step=Math.ceil(samples.length/150)||1;
   o+='\nLEITURAS (1 a cada '+step+')\n'+['tempo_s',...ps.map(p=>PIDS[p][0])].join(';')+'\n'+samples.filter((_,i)=>i%step===0).map(s=>[s.t.toFixed(1),...ps.map(p=>p in s?s[p].toFixed(2):'')].join(';')).join('\n');
+  o+='\n\nREGISTRO TÉCNICO (comandos e respostas do adaptador)\n'+log.join('\n');
   $('rel').value=o;$('bCopy').disabled=$('bDown').disabled=false;
 }
 async function openSerial(){
@@ -169,7 +180,8 @@ async function openDemo(){
   let n=0;const sup={'0100':'4100BE3FA813','0120':'412080020001','0140':'414040000000'};
   const one={'0101':'410182076500','03':'00A\r0:430403010171\r1:0420013300AAAA','07':'470103 00'.replace(' ',''),'0A':'NO DATA','ATRV':'13.9V','ATDP':'AUTO, ISO 15765-4 (CAN 11/500)','ATZ':'ELM327 v1.5'};
   return{write:async s=>{const c=s.trim();let r=sup[c]||one[c];
-    if(c==='0100'&&!n++)r='SEARCHING...\r'+r;
+    if(location.hash==='#mudo'&&/^0|^AT(RV|DP)/.test(c))r=/^0/.test(c)?'SEARCHING...\rUNABLE TO CONNECT':'12.4V';
+    if(c==='0100'&&!n++&&r!==undefined&&location.hash!=='#mudo')r='SEARCHING...\r'+r;
     if(!r&&c.startsWith('AT'))r='OK';
     if(!r){const p=c.slice(2),j=Math.floor(Math.random()*6),v={'04':[70+j],'05':[125+j],'06':[138+j],'07':[150],'0B':[35+j],'0C':[13,j*20],'0D':[0],'0E':[145+j],'0F':[75],'10':[1,20+j],'11':[40],'14':[20+j*25,255],'15':[130,255],'2F':[128],'42':[54,100]}[p];r=v?'41'+p+v.map(hx).join(''):'NO DATA'}
     setTimeout(()=>feed(r+'\r\r>'),15)},close:async()=>{}};
