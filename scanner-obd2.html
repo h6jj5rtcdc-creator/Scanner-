@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scanner OBD2</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#15181b);--ink:light-dark(#171b1f,#f2f3f4);--mut:light-dark(#555e66,#aab2b9);--line:light-dark(#d5dadd,#343a40);--red:light-dark(#c62828,#ff7b72)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+header{background:#c62828;color:#fff;padding:24px 16px}
+header h1{margin:0;font-size:32px;line-height:1.1}header p{margin:8px 0 0}
+header>*,main{max-width:760px;margin-inline:auto}
+main{padding:16px}h2{font-size:20px;margin:28px 0 8px}
+.bts{display:flex;flex-wrap:wrap;gap:8px}
+button{min-height:48px;padding:8px 18px;font:600 16px system-ui,sans-serif;border:2px solid #c62828;border-radius:8px;background:#c62828;color:#fff;cursor:pointer}
+button.sec{background:transparent;color:var(--ink);border-color:var(--line)}
+button:disabled{opacity:.45;cursor:default}button:focus-visible{outline:3px solid #2f7de1;outline-offset:2px}
+#st{margin:16px 0;font-weight:600}#av{color:var(--red)}
+#vals{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:0 16px}
+#vals div{border-bottom:1px solid var(--line);padding:10px 0}
+#vals b{display:block;font-size:26px;font-variant-numeric:tabular-nums}#vals span{color:var(--mut);font-size:14px}
+#cods{font-size:18px;font-weight:600;white-space:pre-line}
+textarea{width:100%;height:200px;font:13px/1.4 monospace;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);margin-bottom:8px}
+small{color:var(--mut);font-size:14px}
+</style></head><body>
+<header><h1>Scanner OBD2</h1><p>Lê os códigos e sensores do carro e gera um relatório para o Claude analisar.</p></header>
+<main>
+<div class="bts">
+<button id="bClass">Bluetooth comum</button>
+<button id="bBle">Bluetooth LE</button>
+<button id="bDemo" class="sec">Ver simulação</button>
+<button id="bStop" class="sec" disabled>Parar e gerar relatório</button>
+</div>
+<p><small>Pareie o adaptador nas configurações do aparelho antes de usar o Bluetooth comum. Esta página só lê: não apaga códigos nem altera nada no carro. Não mexa nela dirigindo.</small></p>
+<p id="av" role="alert"></p><p id="st" role="status">Desconectado</p>
+<h2>Códigos de falha</h2><div id="cods">Ainda não lidos</div>
+<h2>Sensores ao vivo</h2><div id="vals"></div>
+<h2>Relatório</h2>
+<textarea id="rel" readonly aria-label="Relatório" placeholder="O relatório aparece aqui quando você tocar em Parar."></textarea>
+<div class="bts"><button id="bCopy" disabled>Copiar relatório</button><button id="bDown" class="sec" disabled>Baixar arquivo</button></div>
+</main>
+<script>
+{
+const $=i=>document.getElementById(i);
+const PIDS={
+'04':['Carga do motor','%',b=>b[0]*100/255],'05':['Temperatura do motor','°C',b=>b[0]-40],
+'06':['Correção curta banco 1','%',b=>b[0]/1.28-100],'07':['Correção longa banco 1','%',b=>b[0]/1.28-100],
+'08':['Correção curta banco 2','%',b=>b[0]/1.28-100],'09':['Correção longa banco 2','%',b=>b[0]/1.28-100],
+'0B':['Pressão do coletor MAP','kPa',b=>b[0]],'0C':['Rotação','rpm',b=>(b[0]*256+b[1])/4],
+'0D':['Velocidade','km/h',b=>b[0]],'0E':['Avanço de ignição','°',b=>b[0]/2-64],
+'0F':['Ar de admissão','°C',b=>b[0]-40],'10':['Fluxo de ar MAF','g/s',b=>(b[0]*256+b[1])/100],
+'11':['Borboleta','%',b=>b[0]*100/255],'14':['Sonda 1 banco 1','V',b=>b[0]/200],'15':['Sonda 2 banco 1','V',b=>b[0]/200],
+'2F':['Nível de combustível','%',b=>b[0]*100/255],'33':['Pressão barométrica','kPa',b=>b[0]],
+'42':['Tensão do módulo','V',b=>(b[0]*256+b[1])/1000],'52':['Etanol no combustível','%',b=>b[0]*100/255],'5C':['Temperatura do óleo','°C',b=>b[0]-40]};
+let link=null,buf='',wake=null,lost=false,run=false,codes={},mil='',volt='',proto='',samples=[],t0=0,demo=false;
+
+// Recebe texto do adaptador; '>' indica fim da resposta
+function feed(s){buf+=s.replace(/\0/g,'');if(buf.includes('>')&&wake){const i=buf.indexOf('>'),r=buf.slice(0,i);buf=buf.slice(i+1);const w=wake;wake=null;w.ok(r)}}
+function drop(){lost=true;if(wake){const w=wake;wake=null;w.no(new Error('A conexão com o adaptador caiu.'))}}
+async function cmd(c,ms=6000){
+  if(lost)throw new Error('A conexão com o adaptador caiu.');
+  buf='';let tm;
+  const p=new Promise((ok,no)=>{wake={ok,no};tm=setTimeout(()=>{wake=null;no(new Error('O adaptador não respondeu ao comando '+c+'.'))},ms)});
+  p.catch(()=>{});
+  try{await link.write(c+'\r');return await p}finally{clearTimeout(tm)}
+}
+// Transforma a resposta em mensagens de bytes, juntando respostas de várias linhas
+function msgs(r){
+  const out=[];let multi=null,len=0;
+  const end=()=>{if(multi!==null){out.push(len?multi.slice(0,len*2):multi);multi=null;len=0}};
+  for(let l of r.replace(/SEARCHING\.*/g,'').split(/[\r\n]+/)){
+    l=l.replace(/\s/g,'').toUpperCase();if(!l)continue;
+    const m=l.match(/^([0-9A-F]):([0-9A-F]+)$/);
+    if(m){if(multi===null)multi='';multi+=m[2];continue}
+    if(/^[0-9A-F]{3}$/.test(l)){end();len=parseInt(l,16);continue}
+    end();if(/^([0-9A-F]{2})+$/.test(l))out.push(l);
+  }
+  end();return out.map(h=>h.match(/../g).map(x=>parseInt(x,16)));
+}
+const hx=n=>n.toString(16).toUpperCase().padStart(2,'0');
+async function pid(p){const ms=msgs(await cmd('01'+p));return ms.filter(m=>m[0]===0x41&&hx(m[1])===p).map(m=>m.slice(2))}
+function dtcs(ms,mode){
+  const s=new Set();
+  for(const m of ms){if(m[0]!==mode)continue;let d=m.slice(1);if(d.length%2)d=d.slice(1);
+    for(let i=0;i+1<d.length;i+=2)if(d[i]||d[i+1])s.add('PCBU'[d[i]>>6]+((d[i]>>4)&3)+(d[i]&15).toString(16).toUpperCase()+hx(d[i+1]))}
+  return [...s];
+}
+async function readCodes(){
+  for(const [c,mode,n] of [['03',0x43,'Confirmados'],['07',0x47,'Pendentes'],['0A',0x4A,'Permanentes']]){
+    const r=await cmd(c),ms=msgs(r).filter(m=>m[0]===mode);
+    codes[n]=ms.length?dtcs(ms,mode):null;
+  }
+  const b=await pid('01');mil=b.length?(b.some(x=>x[0]&128)?'ACESA':'apagada'):'não informada';
+  $('cods').textContent=codesText();
+}
+const codesText=()=>Object.entries(codes).map(([n,v])=>n+': '+(v===null?'sem resposta do carro':v.length?v.join(', '):'nenhum')).join('\n')+'\nLuz da injeção: '+mil;
+const fmt=v=>v.toFixed(Math.abs(v)<10?2:1).replace('.',',');
+
+async function session(open){
+  $('av').textContent='';lost=false;buf='';codes={};samples=[];volt='';mil='';run=true;
+  $('rel').value='';$('bCopy').disabled=$('bDown').disabled=true;$('cods').textContent='Ainda não lidos';
+  for(const b of ['bClass','bBle','bDemo'])$(b).disabled=true;
+  let got=false;
+  try{
+    $('st').textContent='Conectando…';link=await open();
+    $('st').textContent='Preparando o adaptador…';
+    await cmd('ATZ',8000);for(const c of ['ATE0','ATL0','ATS0','ATH0','ATSP0'])await cmd(c);
+    $('st').textContent='Procurando o módulo do carro…';
+    const first=await cmd('0100',25000);
+    if(!msgs(first).some(m=>m[0]===0x41))throw new Error('O adaptador conectou, mas o carro não respondeu. Confira se a ignição está ligada e o plugue bem encaixado.');
+    volt=(await cmd('ATRV')).trim();proto=(await cmd('ATDP')).trim();
+    const sup=new Set();
+    for(const base of [0,0x20,0x40]){
+      if(base&&!sup.has(hx(base)))break;
+      for(const b of await pid(hx(base)))for(let i=0;i<32;i++)if(b[i>>3]&(128>>(i%8)))sup.add(hx(base+i+1));
+    }
+    got=true;$('st').textContent='Lendo códigos…';await readCodes();
+    const list=Object.keys(PIDS).filter(p=>sup.has(p));
+    $('vals').replaceChildren(...list.map(p=>{const d=document.createElement('div');d.innerHTML='<b>–</b><span></span>';d.lastChild.textContent=PIDS[p][0]+' ('+PIDS[p][1]+')';d.id='p'+p;return d}));
+    $('bStop').disabled=false;t0=Date.now();
+    while(run){
+      const row={t:(Date.now()-t0)/1000};
+      for(const p of list){if(!run)break;const b=(await pid(p))[0];if(!b||!b.length)continue;const v=PIDS[p][2](b);if(Number.isFinite(v)){row[p]=v;$('p'+p).firstChild.textContent=fmt(v)}}
+      samples.push(row);$('st').textContent=(demo?'SIMULAÇÃO: ':'')+'Gravando há '+Math.round(row.t)+' s, '+samples.length+' leituras';
+      await new Promise(r=>setTimeout(r,100));
+    }
+    $('st').textContent='Leitura encerrada. Copie o relatório e cole na conversa com o Claude.';
+  }catch(e){
+    if(e.name==='NotFoundError')$('av').textContent='Nenhum adaptador foi escolhido.';
+    else $('av').textContent=e.message||String(e);
+    $('st').textContent='Desconectado';
+  }
+  if(got)report();
+  try{await link?.close()}catch{}
+  link=null;run=false;$('bStop').disabled=true;for(const b of ['bClass','bBle','bDemo'])$(b).disabled=false;
+}
+function report(){
+  const ps=Object.keys(PIDS).filter(p=>samples.some(s=>p in s));
+  let o='RELATÓRIO OBD2'+(demo?' - SIMULAÇÃO, NÃO É UM CARRO REAL':'')+'\nData: '+new Date().toLocaleString('pt-BR')+'\nProtocolo: '+proto+'\nBateria no conector: '+volt+'\n\nCÓDIGOS\n'+(Object.keys(codes).length?codesText():'não lidos')+'\n\nRESUMO (mínimo / média / máximo)\n';
+  for(const p of ps){const v=samples.filter(s=>p in s).map(s=>s[p]);o+=PIDS[p][0]+' ('+PIDS[p][1]+'): '+fmt(v.reduce((a,b)=>Math.min(a,b)))+' / '+fmt(v.reduce((a,b)=>a+b,0)/v.length)+' / '+fmt(v.reduce((a,b)=>Math.max(a,b)))+'\n'}
+  const step=Math.ceil(samples.length/150)||1;
+  o+='\nLEITURAS (1 a cada '+step+')\n'+['tempo_s',...ps.map(p=>PIDS[p][0])].join(';')+'\n'+samples.filter((_,i)=>i%step===0).map(s=>[s.t.toFixed(1),...ps.map(p=>p in s?s[p].toFixed(2):'')].join(';')).join('\n');
+  $('rel').value=o;$('bCopy').disabled=$('bDown').disabled=false;
+}
+async function openSerial(){
+  if(!navigator.serial)throw new Error(isSecureContext?'Este navegador não aceita Bluetooth comum. Use o Chrome atualizado no Android ou no computador.':'O navegador bloqueou o Bluetooth porque a página não está num endereço https. No computador, abra o arquivo no Chrome.');
+  const port=await navigator.serial.requestPort();await port.open({baudRate:38400});
+  const rd=port.readable.getReader(),wr=port.writable.getWriter(),dec=new TextDecoder(),enc=new TextEncoder();
+  const loop=(async()=>{try{for(;;){const {value,done}=await rd.read();if(done)break;feed(dec.decode(value,{stream:true}))}}catch{}drop()})();
+  return{write:s=>wr.write(enc.encode(s)),close:async()=>{await rd.cancel().catch(()=>{});await loop;rd.releaseLock();wr.releaseLock();await port.close()}};
+}
+const BLE=[0xfff0,0xffe0,0x18f0,'e7810a71-73ae-499d-8c15-faa9aef0c3f2'];
+async function openBle(){
+  if(!navigator.bluetooth)throw new Error(isSecureContext?'Este navegador não aceita Bluetooth LE. Use o Chrome no Android ou no computador.':'O navegador bloqueou o Bluetooth porque a página não está num endereço https. No computador, abra o arquivo no Chrome.');
+  const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:BLE});
+  dev.addEventListener('gattserverdisconnected',drop);
+  try{
+    const g=await dev.gatt.connect();
+    for(const s of await g.getPrimaryServices()){
+      const cs=await s.getCharacteristics(),n=cs.find(c=>c.properties.notify||c.properties.indicate),w=cs.find(c=>c.properties.write||c.properties.writeWithoutResponse);
+      if(!n||!w)continue;
+      const dec=new TextDecoder(),enc=new TextEncoder();
+      n.addEventListener('characteristicvaluechanged',e=>feed(dec.decode(e.target.value)));await n.startNotifications();
+      return{write:async t=>{const b=enc.encode(t);for(let i=0;i<b.length;i+=20){const k=b.slice(i,i+20);await(w.properties.write?w.writeValueWithResponse(k):w.writeValueWithoutResponse(k))}},close:async()=>dev.gatt.disconnect()};
+    }
+  }catch(e){dev.gatt.disconnect();if(e.name!=='NotFoundError')throw e}
+  dev.gatt.disconnect();throw new Error('Esse aparelho não parece ser um adaptador OBD2 compatível com Bluetooth LE.');
+}
+async function openDemo(){
+  let n=0;const sup={'0100':'4100BE3FA813','0120':'412080020001','0140':'414040000000'};
+  const one={'0101':'410182076500','03':'00A\r0:430403010171\r1:0420013300AAAA','07':'470103 00'.replace(' ',''),'0A':'NO DATA','ATRV':'13.9V','ATDP':'AUTO, ISO 15765-4 (CAN 11/500)','ATZ':'ELM327 v1.5'};
+  return{write:async s=>{const c=s.trim();let r=sup[c]||one[c];
+    if(c==='0100'&&!n++)r='SEARCHING...\r'+r;
+    if(!r&&c.startsWith('AT'))r='OK';
+    if(!r){const p=c.slice(2),j=Math.floor(Math.random()*6),v={'04':[70+j],'05':[125+j],'06':[138+j],'07':[150],'0B':[35+j],'0C':[13,j*20],'0D':[0],'0E':[145+j],'0F':[75],'10':[1,20+j],'11':[40],'14':[20+j*25,255],'15':[130,255],'2F':[128],'42':[54,100]}[p];r=v?'41'+p+v.map(hx).join(''):'NO DATA'}
+    setTimeout(()=>feed(r+'\r\r>'),15)},close:async()=>{}};
+}
+$('bClass').onclick=()=>{demo=false;session(openSerial)};
+$('bBle').onclick=()=>{demo=false;session(openBle)};
+$('bDemo').onclick=()=>{demo=true;session(openDemo)};
+$('bStop').onclick=()=>{run=false;$('bStop').disabled=true};
+$('bCopy').onclick=async()=>{try{await navigator.clipboard.writeText($('rel').value);$('bCopy').textContent='Copiado'}catch{$('rel').select();$('bCopy').textContent=document.execCommand('copy')?'Copiado':'Selecione e copie acima'}setTimeout(()=>$('bCopy').textContent='Copiar relatório',2500)};
+$('bDown').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+$('rel').value],{type:'text/plain'}));a.download='relatorio-obd2.txt';a.click()};
+}
+</script></body></html>
